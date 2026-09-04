@@ -1,0 +1,32 @@
+diff --git a/openfprintd/device.py b/openfprintd/device.py
+index f79eeaa..905212a 100644
+--- a/openfprintd/device.py
++++ b/openfprintd/device.py
+@@ -69,8 +69,25 @@ class Device(dbus.service.Object):
+         self.callbacks = []
+ 
+     def set_target(self, target_name, sender):
+-        self.target = self.bus.get_object(sender, target_name, introspect=False)
+-        self.target = dbus.Interface(self.target, 'io.github.uunicorn.Fprint.Device')
++        obj = self.bus.get_object(sender, target_name, introspect=False)
++        self.target = dbus.Interface(obj, 'io.github.uunicorn.Fprint.Device')
++
++        # Mirror the backend's real properties. fprintd clients (GNOME Settings,
++        # fprintd-enroll) size the enrollment progress by num-enroll-stages; a
++        # hardcoded 5 against a backend that needs 15 stages shows 100% after a
++        # third of the scans.
++        try:
++            props = dbus.Interface(obj, dbus.PROPERTIES_IFACE).GetAll(
++                'io.github.uunicorn.Fprint.Device')
++            self.target_props = dbus.Dictionary({
++                'name': props.get('Name', self.target_props['name']),
++                'num-enroll-stages': dbus.Int32(props.get('NumEnrollStages',
++                    self.target_props['num-enroll-stages'])),
++                'scan-type': props.get('ScanType', self.target_props['scan-type']),
++            })
++            logging.debug('device props from %s: %s' % (sender, dict(self.target_props)))
++        except dbus.DBusException as e:
++            logging.warning('could not read backend properties, using defaults: %s' % e)
+         self.target.connect_to_signal('VerifyStatus', self.VerifyStatus)
+         self.target.connect_to_signal('VerifyFingerSelected', self.VerifyFingerSelected)
+         self.target.connect_to_signal('EnrollStatus', self.EnrollStatus)

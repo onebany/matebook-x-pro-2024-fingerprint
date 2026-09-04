@@ -1,0 +1,10 @@
+[Unit]
+Description=Tell open-fprintd backends to suspend
+Before=sleep.target
+
+[Service]
+Type=oneshot
+ExecStart=/usr/lib/open-fprintd/suspend.py
+
+[Install]
+WantedBy=sleep.target
