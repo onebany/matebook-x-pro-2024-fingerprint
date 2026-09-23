@@ -58,7 +58,9 @@ fetch "$SIL6250_REPO" "$SIL6250_REF" "$SRC/sil6250-linux"
 
 # ---------------------------------------------------------------- open-fprintd
 log "open-fprintd"
-apply_once "$SRC/open-fprintd" "$HERE/patches/open-fprintd-proxy-device-props.patch"
+for p in "$HERE"/patches/open-fprintd-*.patch; do
+    apply_once "$SRC/open-fprintd" "$p"
+done
 
 # The stock fprintd owns the D-Bus activation file and bus policy for
 # net.reactivated.Fprint. Divert them so dpkg keeps its hands off ours.
@@ -89,7 +91,10 @@ dkms remove "sil6250/$sil_ver" --all >/dev/null 2>&1 || true
 
 # ------------------------------------------------------------------------- PAM
 log "PAM: fingerprint only via gdm-fingerprint (parallel with password)"
-pam-auth-update --package --remove fprintd
+# --disable records the choice in /var/lib/pam/seen, so later libpam-* upgrades
+# (which re-run pam-auth-update) keep it off. --remove is meant for package
+# removal and leaves the profile "unseen".
+pam-auth-update --disable fprintd
 if grep -q pam_fprintd /etc/pam.d/common-auth; then
     echo "!! pam_fprintd still in /etc/pam.d/common-auth — remove that line by hand" >&2
 fi

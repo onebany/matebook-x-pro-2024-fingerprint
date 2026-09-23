@@ -23,10 +23,10 @@ Both are cloned at pinned commits into `/usr/local/src/matebook-fingerprint`.
 | Step | Detail |
 |------|--------|
 | open-fprintd | Installed system-wide. Stock `fprintd` D-Bus activation and bus policy are diverted with `dpkg-divert`, `fprintd.service` is masked, so apt upgrades cannot switch the stack back. |
-| open-fprintd patch | Device properties (`num-enroll-stages`, `scan-type`) are read from the backend instead of hardcoded, so GNOME Settings shows correct enrollment progress (15 stages). |
+| open-fprintd patches | Device properties (`num-enroll-stages`, `scan-type`) are read from the backend instead of hardcoded, so GNOME Settings shows correct enrollment progress (15 stages). `RegisterDevice`/`Suspend`/`Resume` accept only root callers: upstream lets any local user re-point the device to a fake backend that always reports a match. |
 | suspend/resume | `open-fprintd-suspend/resume.service` notify the backend around sleep. |
 | sil6250 | Upstream `install.sh`: DKMS module, udev rule (`/dev/sil6250`), Rust daemon, unit, D-Bus policy. No debug logging. |
-| PAM | `pam-auth-update --remove fprintd`. Fingerprint stays in `/etc/pam.d/gdm-fingerprint`. |
+| PAM | `pam-auth-update --disable fprintd`. Fingerprint stays in `/etc/pam.d/gdm-fingerprint`. |
 
 ## Notes
 
@@ -45,4 +45,4 @@ Rust toolchain from the archive (`cargo`, `rustc`).
 ## License
 
 GPL-2.0-or-later. Upstream code is fetched at install time;
-`patches/open-fprintd-proxy-device-props.patch` modifies open-fprintd (GPL-2.0).
+`patches/open-fprintd-*.patch` modify open-fprintd (GPL-2.0).

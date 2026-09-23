@@ -1,0 +1,54 @@
+diff --git a/openfprintd/manager.py b/openfprintd/manager.py
+index bc82ee7..149dd8e 100644
+--- a/openfprintd/manager.py
++++ b/openfprintd/manager.py
+@@ -8,12 +8,24 @@ INTERFACE_NAME = 'net.reactivated.Fprint.Manager'
+ class NoSuchDevice(dbus.DBusException):
+     _dbus_error_name = 'net.reactivated.Fprint.Error.NoSuchDevice'
+ 
++class PermissionDenied(dbus.DBusException):
++    _dbus_error_name = 'net.reactivated.Fprint.Error.PermissionDenied'
++
+ class Manager(dbus.service.Object):
+     def __init__(self, bus_name):
+         dbus.service.Object.__init__(self, bus_name, '/net/reactivated/Fprint/Manager')
+         self.bus_name = bus_name
+         self.devices = {}
+ 
++    def require_root(self, sender):
++        # RegisterDevice/Suspend/Resume are for the root backend daemons and
++        # the root suspend hooks only. The bus policy lets any local user call
++        # them, so without this a user process could re-register the device
++        # path to a fake backend that always answers "verify-match", or
++        # suspend the reader for everyone.
++        if self.bus_name.get_bus().get_unix_user(sender) != 0:
++            raise PermissionDenied('Permission denied')
++
+     @dbus.service.method(dbus_interface=INTERFACE_NAME,
+                          in_signature='', 
+                          out_signature='ao',
+@@ -47,7 +59,7 @@ class Manager(dbus.service.Object):
+                          connection_keyword='connection',
+                          sender_keyword='sender')
+     def RegisterDevice(self, dev, sender, connection):
+-        # TODO: polkit: make sure we're talking to a root process!
++        self.require_root(sender)
+         logging.debug('RegisterDevice %s %s' % (sender, repr(dev)))
+ 
+         if dev not in self.devices:
+@@ -62,6 +74,7 @@ class Manager(dbus.service.Object):
+                          connection_keyword='connection',
+                          sender_keyword='sender')
+     def Suspend(self, sender, connection):
++        self.require_root(sender)
+         logging.debug('Suspend')
+ 
+         for dev in self.devices.values():
+@@ -75,6 +88,7 @@ class Manager(dbus.service.Object):
+                          connection_keyword='connection',
+                          sender_keyword='sender')
+     def Resume(self, sender, connection):
++        self.require_root(sender)
+         logging.debug('Resume')
+ 
+         for dev in self.devices.values():
