@@ -4,11 +4,19 @@ Silead SIL6250 reader in the power button. Login and lock screen accept
 **finger or password, whichever comes first** (GDM/GNOME run both prompts in
 parallel). `sudo` and polkit dialogs use the password only.
 
+Install (one command), then enroll a finger:
+
 ```bash
-git clone <repo-url> matebook-x-pro-2024-fingerprint
-cd matebook-x-pro-2024-fingerprint
-sudo ./install.sh
+sudo apt install -y git && git clone https://github.com/onebany/matebook-x-pro-2024-fingerprint && sudo ./matebook-x-pro-2024-fingerprint/install.sh
 fprintd-enroll          # hold a finger on the POWER BUTTON 2-3 s per step
+```
+
+All three MateBook X Pro 2024 repos ([camera](https://github.com/onebany/matebook-x-pro-2024-camera),
+[fingerprint](https://github.com/onebany/matebook-x-pro-2024-fingerprint),
+[audio-power](https://github.com/onebany/matebook-x-pro-2024-audio-power)) at once, then reboot:
+
+```bash
+sudo apt install -y git && for r in camera fingerprint audio-power; do git clone https://github.com/onebany/matebook-x-pro-2024-$r && sudo ./matebook-x-pro-2024-$r/install.sh || break; done
 ```
 
 Built on:

@@ -26,7 +26,7 @@ fi
 
 echo "PAM"
 grep -q pam_fprintd /etc/pam.d/common-auth \
-    && fail "pam_fprintd in common-auth: password prompts will wait for the reader (sudo pam-auth-update --remove fprintd)" \
+    && fail "pam_fprintd in common-auth: password prompts will wait for the reader (sudo pam-auth-update --disable fprintd)" \
     || ok "common-auth clean (fingerprint via gdm-fingerprint only)"
 grep -q pam_fprintd /etc/pam.d/gdm-fingerprint 2>/dev/null && ok "gdm-fingerprint present" || fail "gdm-fingerprint missing"
 
