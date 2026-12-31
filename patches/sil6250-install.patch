@@ -1,5 +1,5 @@
 diff --git a/install.sh b/install.sh
-index 57d7161..4fb74ee 100755
+index 57d7161..a669c7d 100755
 --- a/install.sh
 +++ b/install.sh
 @@ -34,9 +34,8 @@ stage_kernel() {
@@ -16,21 +16,31 @@ index 57d7161..4fb74ee 100755
 +    as_root dkms install "sil6250/${ver}" -k "$(uname -r)" --force
    else
      warn "dkms not found; building out-of-tree (won't survive kernel upgrades)"
-@@ -65,5 +64,5 @@ stage_kernel() {
+@@ -64,6 +63,7 @@ stage_kernel() {
+       warn "modprobe failed (no SIL6250 ACPI device on this machine?): ${mperr:-unknown error}"
      fi
++    return 1
    fi
 -  as_root udevadm trigger -s misc || true
 +  as_root udevadm trigger --settle --subsystem-match=misc --sysname-match=sil6250
  }
 
-@@ -106,5 +105,5 @@ stage_daemon() {
+@@ -106,5 +106,5 @@ stage_daemon() {
    as_root systemctl daemon-reload
    as_root systemctl enable sil6250d
 -  as_root systemctl restart sil6250d || true
 +  as_root systemctl restart sil6250d
  }
 
-@@ -192,5 +191,5 @@ main() {
+@@ -186,4 +186,7 @@ main() {
+   done
+
++  # The wrapper runs kernel and daemon separately and checks the complete stack.
++  if [[ ${SIL6250_WRAPPED:-} == 1 ]]; then return 0; fi
++
+   # Enrollment only works once the whole stack is present: the kernel module
+   # exposes /dev/sil6250, and sil6250d ('daemon') registers the device with
+@@ -192,5 +195,5 @@ main() {
    local ran=" ${stages[*]} "
    if [[ "$ran" == *" kernel "* && "$ran" == *" daemon "* ]]; then
 -    log "Done. Enroll with: fprintd-enroll (or GNOME/KDE Settings)"
