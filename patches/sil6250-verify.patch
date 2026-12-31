@@ -1,0 +1,688 @@
+diff --git a/Cargo.lock b/Cargo.lock
+index cae9dec..6be0c5f 100644
+--- a/Cargo.lock
++++ b/Cargo.lock
+@@ -589,4 +589,5 @@ dependencies = [
+  "futures-util",
+  "libc",
++ "nix",
+  "sil6250",
+  "tokio",
+diff --git a/sil6250d/Cargo.toml b/sil6250d/Cargo.toml
+index e764910..b5c8393 100644
+--- a/sil6250d/Cargo.toml
++++ b/sil6250d/Cargo.toml
+@@ -17,2 +17,3 @@ tracing = "0.1"
+ tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+ libc = "0.2"
++nix = { version = "0.29", features = ["fs"] }
+diff --git a/sil6250d/src/device.rs b/sil6250d/src/device.rs
+index 9b39cad..79e16e5 100644
+--- a/sil6250d/src/device.rs
++++ b/sil6250d/src/device.rs
+@@ -1,6 +1,7 @@
+ use std::sync::atomic::{AtomicBool, Ordering};
+ use std::sync::Arc;
++use std::time::{Duration, Instant};
+
+-use tokio::sync::{Mutex, MutexGuard, Notify};
++use tokio::sync::{Mutex, MutexGuard};
+ use zbus::{interface, object_server::SignalEmitter};
+
+@@ -9,5 +10,7 @@ use crate::storage;
+
+ const ENROLL_STAGES: u32 = 15;
+-const FINGER_MS: u32 = 15_000;
++/// How long one capture call waits for a finger. The loops just call again on
++/// timeout, so this only bounds how quickly they notice cancellation or sleep.
++const POLL_SLICE_MS: u32 = 500;
+ const LIFT_MS: u32 = 4_000;
+ const MAX_SHIFT: i32 = 14;
+@@ -17,15 +20,12 @@ const ENROLL_MAX_REDUNDANT: u32 = ENROLL_STAGES * 4;
+ const QUALITY_MIN: f32 = 0.52;
+ const SIFT_THRESHOLD: i32 = 5;
++/// Attempts (and the delay between them) to reopen the sensor after a sleep.
++const REOPEN_ATTEMPTS: u32 = 5;
++const REOPEN_DELAY: Duration = Duration::from_millis(500);
+
+ pub const OBJECT_PATH: &str = "/io/github/uunicorn/Fprint/Device";
+
+-#[derive(Default)]
+-struct State {
+-    suspended: bool,
+-}
+-
+ pub struct DeviceService {
+     devpath: String,
+-    state: Arc<Mutex<State>>,
+     /// Cancellation flag of the operation currently running, if any.
+     current: Arc<Mutex<Option<Arc<AtomicBool>>>>,
+@@ -34,5 +34,4 @@ pub struct DeviceService {
+     /// once corrupt each other's frames and no TLS handshake ever completes.
+     dev_lock: Arc<Mutex<()>>,
+-    resume_notify: Arc<Notify>,
+ }
+
+@@ -58,4 +57,18 @@ impl Operation {
+         Some(current)
+     }
++
++    // Check the sleep boundary *after* waiting for the publication lock. A
++    // decision from before suspend must not unlock the resumed session.
++    async fn finish_verify(
++        &self, emitter: &SignalEmitter<'_>, status: &str, slept: impl FnOnce() -> bool,
++    ) -> bool {
++        let Some(mut current) = self.lock_current().await else { return true; };
++        if slept() {
++            return false; // keep this request alive for a fresh scan
++        }
++        let _ = DeviceService::verify_status(emitter, status, true).await;
++        *current = None;
++        true
++    }
+ }
+
+@@ -64,8 +77,6 @@ impl DeviceService {
+         DeviceService {
+             devpath,
+-            state: Arc::default(),
+             current: Arc::default(),
+             dev_lock: Arc::default(),
+-            resume_notify: Arc::new(Notify::new()),
+         }
+     }
+@@ -105,6 +116,7 @@ impl DeviceService {
+     }
+
+-    async fn list_enrolled_fingers(&self, username: &str) -> Vec<String> {
++    async fn list_enrolled_fingers(&self, username: &str) -> zbus::fdo::Result<Vec<String>> {
+         storage::list_enrolled(username)
++            .map_err(|_| zbus::fdo::Error::Failed("cannot list enrollments".into()))
+     }
+
+@@ -120,8 +132,4 @@ impl DeviceService {
+         finger_name: &str,
+     ) -> zbus::fdo::Result<()> {
+-        if self.state.lock().await.suspended {
+-            return Err(zbus::fdo::Error::Failed("suspended".into()));
+-        }
+-
+         let operation = self.begin_op().await;
+         let dev_lock = Arc::clone(&self.dev_lock);
+@@ -139,5 +147,5 @@ impl DeviceService {
+                 if operation.is_cancelled() {
+                     tracing::debug!("enroll superseded before it reached the sensor");
+-                    ("enroll-failed", true)
++                    return;
+                 } else {
+                     let result = tokio::task::spawn_blocking({
+@@ -154,4 +162,5 @@ impl DeviceService {
+                     match result {
+                         Ok(Ok(())) => ("enroll-completed", true),
++                        Ok(Err(_)) if operation.is_cancelled() => return,
+                         Ok(Err(e)) => {
+                             tracing::error!("enroll error: {e}");
+@@ -195,48 +204,20 @@ impl DeviceService {
+
+         tokio::task::spawn(async move {
+-            // Only the terminal decision is emitted here; the non-terminal
+-            // "verify-retry-scan" signals for poor scans are emitted from inside
+-            // verify_blocking as the user re-presses, so any error returned here
+-            // is final and must complete the operation (done = true).
+-            let (status, done) = {
+-                // Wait for any previous engine to let go of the sensor.
+-                let _device = dev_lock.lock().await;
+-
+-                if operation.is_cancelled() {
+-                    // A newer verify owns the sensor now; opening a second
+-                    // engine here is what used to wedge the handshake.
+-                    tracing::debug!("verify superseded before it reached the sensor");
+-                    ("verify-no-match", true)
+-                } else {
+-                    let result = tokio::task::spawn_blocking({
+-                        let operation = operation.clone();
+-                        let emitter = emitter.clone();
+-                        let username = username.clone();
+-                        let finger_name = finger_name.clone();
+-                        move || {
+-                            verify_blocking(&devpath, &username, &finger_name, &operation, emitter)
+-                        }
+-                    })
+-                    .await;
+-
+-                    match result {
+-                        Ok(Ok(true)) => ("verify-match", true),
+-                        Ok(Ok(false)) => ("verify-no-match", true),
+-                        Ok(Err(e)) => {
+-                            tracing::warn!("verify error: {e}");
+-                            ("verify-no-match", true)
+-                        }
+-                        Err(e) => {
+-                            tracing::error!("verify task panicked: {e}");
+-                            ("verify-no-match", true)
+-                        }
+-                    }
+-                }
+-            };
+-
+-            if let Some(mut current) = operation.lock_current().await {
+-                let _ = DeviceService::verify_status(&emitter, status, done).await;
+-                *current = None;
+-            };
++            let _device = dev_lock.lock().await;
++            if operation.is_cancelled() {
++                return;
++            }
++            let result = tokio::task::spawn_blocking({
++                let operation = operation.clone();
++                let emitter = emitter.clone();
++                move || verify_blocking(&devpath, &username, &finger_name, &operation, emitter)
++            }).await;
++            match result {
++                Ok(Ok(())) => return,
++                Ok(Err(_)) if operation.is_cancelled() => return,
++                Ok(Err(e)) => tracing::warn!("verify error: {e}"),
++                Err(e) => tracing::error!("verify task panicked: {e}"),
++            }
++            operation.finish_verify(&emitter, "verify-unknown-error", || false).await;
+         });
+
+@@ -254,12 +235,15 @@ impl DeviceService {
+     }
+
++    // Sent by open-fprintd's optional suspend/resume units, and too late to
++    // act on: open-fprintd-suspend runs alongside the suspend, not before it.
++    // The capture loops notice a sleep themselves (Engine::slept) and reopen
++    // the sensor. Cancelling here would strand a client mid-verify, such as
++    // pam_fprintd in a lock screen, until its own timeout.
+     async fn suspend(&self) {
+-        self.state.lock().await.suspended = true;
+-        self.cancel_current().await;
++        tracing::debug!("suspend requested");
+     }
+
+     async fn resume(&self) {
+-        self.state.lock().await.suspended = false;
+-        self.resume_notify.notify_waiters();
++        tracing::debug!("resume requested");
+     }
+
+@@ -288,4 +272,55 @@ impl DeviceService {
+ }
+
++/// Open a fresh engine after the system slept under the old one.
++///
++/// The sensor loses its state (TLS session included) across suspend/hibernate.
++/// The running operation carries on with the new engine, so a client waiting
++/// on it, such as pam_fprintd in a lock screen, never notices the sleep.
++fn reopen_after_sleep(devpath: &str, operation: &Operation) -> anyhow::Result<Engine> {
++    tracing::debug!("system slept; reopening the sensor");
++    let mut attempt = 1;
++    loop {
++        if operation.is_cancelled() {
++            anyhow::bail!("cancelled");
++        }
++        match Engine::open(devpath) {
++            Ok(engine) => {
++                tracing::info!(attempt, "sensor reopened after sleep");
++                return Ok(engine);
++            }
++            // The device can take a moment to come back after resume.
++            Err(e) if attempt < REOPEN_ATTEMPTS => {
++                tracing::debug!(attempt, "reopening the sensor failed: {e}");
++                std::thread::sleep(REOPEN_DELAY);
++                attempt += 1;
++            }
++            Err(e) => return Err(e.into()),
++        }
++    }
++}
++
++fn wait_for_lift(engine: &mut Engine, op: &Operation) -> std::io::Result<()> {
++    let deadline = Instant::now() + Duration::from_millis(LIFT_MS.into());
++    while !op.is_cancelled() && !engine.slept() {
++        let left = deadline.saturating_duration_since(Instant::now()).as_millis() as u32;
++        if left == 0 || engine.wait_finger_up(left.min(POLL_SLICE_MS))? {
++            break;
++        }
++    }
++    Ok(())
++}
++
++fn usable_sample(frame: &Frame, kept: &[Frame]) -> Option<Features> {
++    let q = frame.quality();
++    if !q.is_finite() || q < QUALITY_MIN || kept.iter().any(|reference| {
++        frame.ncc_vs(reference, MAX_SHIFT, MIN_OVERLAP) > ENROLL_MAX_NCC
++    }) {
++        return None;
++    }
++    // Quality measures ridge direction, not the number of usable correspondences.
++    let features = Features::extract(frame);
++    (features.kp.len() >= SIFT_THRESHOLD as usize).then_some(features)
++}
++
+ fn enroll_blocking(
+     devpath: &str,
+@@ -307,57 +342,36 @@ fn enroll_blocking(
+             anyhow::bail!("cancelled");
+         }
++        if engine.slept() {
++            drop(engine);
++            engine = reopen_after_sleep(devpath, operation)?;
++        }
+
+-        // Single capture per presentation; classify quality ourselves rather
+-        // than letting capture() force a low-quality frame through on its last
+-        // retry. No finger / unusable read just keeps waiting for a press.
+-        let Some((frame, _raw)) = engine.capture(FINGER_MS, 0.0, 0) else {
++        let Some(frame) = engine.capture(POLL_SLICE_MS)? else {
+             continue;
+         };
+
+-        // Reject poor scans outright: a weak frame pollutes the gallery and
+-        // drags down genuine match scores. Ask the user to present again.
+         if operation.is_cancelled() {
+             anyhow::bail!("cancelled");
+         }
+-        let q = frame.quality();
+-        if q < QUALITY_MIN {
+-            tracing::debug!(q, quality_min = QUALITY_MIN, "enroll: poor scan, retry");
+-            let em = emitter.clone();
+-            rt.block_on(async move {
+-                if let Some(_current) = operation.lock_current().await {
+-                    let _ = DeviceService::enroll_status(&em, "enroll-retry-scan", false).await;
+-                }
+-            });
++        let status = if let Some(features) = usable_sample(&frame, &kept_frames) {
++            kept_features.push(features);
++            kept_frames.push(frame);
++            got += 1;
++            "enroll-stage-passed"
++        } else {
+             redundant += 1;
+             if redundant >= ENROLL_MAX_REDUNDANT {
+                 break;
+             }
+-            engine.wait_finger_up(LIFT_MS);
+-            continue;
+-        }
+-
+-        let too_similar = kept_frames
+-            .iter()
+-            .any(|kept| frame.ncc_vs(kept, MAX_SHIFT, MIN_OVERLAP) > ENROLL_MAX_NCC);
+-
+-        if too_similar {
+-            redundant += 1;
+-            if redundant >= ENROLL_MAX_REDUNDANT {
+-                break;
++            "enroll-retry-scan"
++        };
++        rt.block_on(async {
++            if let Some(_current) = operation.lock_current().await {
++                let _ = DeviceService::enroll_status(&emitter, status, false).await;
+             }
+-        } else {
+-            kept_features.push(Features::extract(&frame));
+-            kept_frames.push(frame);
+-            got += 1;
+-            let em = emitter.clone();
+-            rt.block_on(async move {
+-                if let Some(_current) = operation.lock_current().await {
+-                    let _ = DeviceService::enroll_status(&em, "enroll-stage-passed", false).await;
+-                }
+-            });
+-        }
++        });
+
+         if got < ENROLL_STAGES {
+-            engine.wait_finger_up(LIFT_MS);
++            wait_for_lift(&mut engine, operation)?;
+         }
+     }
+@@ -367,6 +381,5 @@ fn enroll_blocking(
+     }
+
+-    let kp_counts: Vec<usize> = kept_features.iter().map(|f| f.kp.len()).collect();
+-    tracing::debug!(stages = got, ?kp_counts, "enroll complete");
++    tracing::debug!(stages = got, "enroll complete");
+     rt.block_on(async {
+         let _current = operation.lock_current().await
+@@ -384,5 +397,5 @@ fn verify_blocking(
+     operation: &Operation,
+     emitter: SignalEmitter<'_>,
+-) -> anyhow::Result<bool> {
++) -> anyhow::Result<()> {
+     // fprintd uses the sentinel finger "any" to mean "match against any
+     // enrolled finger". Build a combined gallery from every stored finger in
+@@ -390,5 +403,5 @@ fn verify_blocking(
+     let gallery = if finger_name == "any" {
+         let mut all = Vec::new();
+-        for finger in storage::list_enrolled(username) {
++        for finger in storage::list_enrolled(username)? {
+             all.extend(storage::load_features(username, &finger)?);
+         }
+@@ -398,5 +411,5 @@ fn verify_blocking(
+     };
+     if gallery.is_empty() {
+-        anyhow::bail!("no enrolled data for {username}/{finger_name}");
++        anyhow::bail!("no enrolled data");
+     }
+
+@@ -412,9 +425,10 @@ fn verify_blocking(
+             anyhow::bail!("cancelled");
+         }
++        if engine.slept() {
++            drop(engine);
++            engine = reopen_after_sleep(devpath, operation)?;
++        }
+
+-        // quality_min = 0, max_retry = 0: take a single frame and classify the
+-        // scan ourselves rather than letting capture() silently re-prompt.
+-        let Some((frame, _raw)) = engine.capture(FINGER_MS, 0.0, 0) else {
+-            // No finger or an unusable read this round — keep waiting for a press.
++        let Some(frame) = engine.capture(POLL_SLICE_MS)? else {
+             continue;
+         };
+@@ -423,7 +437,5 @@ fn verify_blocking(
+             anyhow::bail!("cancelled");
+         }
+-        let q = frame.quality();
+-        if q < QUALITY_MIN {
+-            tracing::debug!(q, quality_min = QUALITY_MIN, "verify: poor scan, retry");
++        let Some(probe) = usable_sample(&frame, &[]) else {
+             let em = emitter.clone();
+             rt.block_on(async move {
+@@ -432,27 +444,13 @@ fn verify_blocking(
+                 }
+             });
+-            engine.wait_finger_up(LIFT_MS);
++            wait_for_lift(&mut engine, operation)?;
+             continue;
+-        }
++        };
+
+-        let probe = Features::extract(&frame);
+         let score = probe.verify_against(&gallery);
+-        if tracing::enabled!(tracing::Level::DEBUG) {
+-            let per: Vec<i32> = gallery
+-                .iter()
+-                .map(|g| probe.verify_against(std::slice::from_ref(g)))
+-                .collect();
+-            tracing::debug!(
+-                probe_kp = probe.kp.len(),
+-                gallery = gallery.len(),
+-                ?per,
+-                "verify inliers"
+-            );
+-        }
+-        tracing::debug!(score, q, threshold = SIFT_THRESHOLD, "verify result");
+-        if operation.is_cancelled() {
+-            anyhow::bail!("cancelled");
++        let status = if score >= SIFT_THRESHOLD { "verify-match" } else { "verify-no-match" };
++        if rt.block_on(operation.finish_verify(&emitter, status, || engine.slept())) {
++            return Ok(());
+         }
+-        return Ok(score >= SIFT_THRESHOLD);
+     }
+ }
+@@ -494,3 +492,76 @@ mod operation_tests {
+         assert!(operation.lock_current().await.is_none());
+     }
++
++    #[tokio::test]
++    async fn suspend_keeps_operation_alive() {
++        let service = DeviceService::new(String::new());
++        let operation = service.begin_op().await;
++        service.suspend().await;
++        service.resume().await;
++        assert!(!operation.is_cancelled());
++        assert!(operation.lock_current().await.is_some());
++    }
++
++    #[test]
++    fn verify_and_enroll_need_usable_features() {
++        let sample = |texture| Frame {
++            px: std::array::from_fn(|i| {
++                let (x, y) = (i % 64, i / 64);
++                if x < 27 || (texture && (x / 4 + y / 12) % 2 == 1) { 1.0 } else { -1.0 }
++            }),
++        };
++        let edge = sample(false);
++        assert!(edge.quality() >= QUALITY_MIN);
++        assert!(usable_sample(&edge, &[]).is_none());
++        let textured = sample(true);
++        assert!(usable_sample(&textured, &[]).is_some());
++        assert!(usable_sample(&textured, std::slice::from_ref(&textured)).is_none());
++    }
++
++    #[tokio::test]
++    #[ignore = "use dbus-run-session -- cargo test -p sil6250d -- --ignored"]
++    async fn cancel_is_silent_and_missing_data_is_not_a_mismatch() {
++        use futures_util::StreamExt;
++        use tokio::time::timeout;
++
++        let bus = zbus::Connection::session().await.unwrap();
++        let client = zbus::Connection::session().await.unwrap();
++        let proxy = zbus::Proxy::new(
++            &client, bus.unique_name().unwrap().clone(), OBJECT_PATH,
++            "io.github.uunicorn.Fprint.Device",
++        ).await.unwrap();
++        let mut signals = proxy.receive_signal("VerifyStatus").await.unwrap();
++        let emitter = SignalEmitter::new(&bus, OBJECT_PATH).unwrap();
++        let service = DeviceService::new(String::new());
++
++        let guard = service.dev_lock.lock().await;
++        service.verify_start(emitter.clone(), "", "any").await.unwrap();
++        tokio::task::yield_now().await;
++        service.cancel().await.unwrap();
++        drop(guard);
++        assert!(timeout(Duration::from_millis(200), signals.next()).await.is_err(),
++            "cancelled verification published a status");
++
++        // Force sleep between the comparison and lock acquisition. A stale
++        // match stays silent and the next decision can still finish the request.
++        let op = service.begin_op().await;
++        let guard = op.lock_current().await.unwrap();
++        let asleep = AtomicBool::new(false);
++        let publish = op.finish_verify(&emitter, "verify-match", || asleep.load(Ordering::Relaxed));
++        tokio::pin!(publish);
++        assert!(futures_util::poll!(publish.as_mut()).is_pending());
++        asleep.store(true, Ordering::Relaxed);
++        drop(guard);
++        assert!(!publish.await);
++        assert!(op.finish_verify(&emitter, "verify-no-match", || false).await);
++        let msg = timeout(Duration::from_secs(2), signals.next()).await.unwrap().unwrap();
++        let status: (String, bool) = msg.body().deserialize().unwrap();
++        assert_eq!(status, ("verify-no-match".into(), true));
++
++        // An empty user cannot load a gallery or open a sensor.
++        service.verify_start(emitter.clone(), "", "any").await.unwrap();
++        let msg = timeout(Duration::from_secs(2), signals.next()).await.unwrap().unwrap();
++        let status: (String, bool) = msg.body().deserialize().unwrap();
++        assert_eq!(status, ("verify-unknown-error".into(), true));
++    }
+ }
+diff --git a/sil6250d/src/engine.rs b/sil6250d/src/engine.rs
+index 903b133..e603d33 100644
+--- a/sil6250d/src/engine.rs
++++ b/sil6250d/src/engine.rs
+@@ -1,51 +1,30 @@
+ use std::io;
+
+-pub use sil6250::{engine::IMG_SIZE, Features, Frame};
++pub use sil6250::{Features, Frame};
+
+ pub struct Engine(sil6250::Engine);
+
+-// SAFETY: Engine is used from spawn_blocking (single thread at a time).
+-unsafe impl Send for Engine {}
+-
+ impl Engine {
+     pub fn open(devpath: &str) -> io::Result<Self> {
+         let mut e = sil6250::Engine::open(devpath)?;
+         e.set_key(Some("shiba"))?;
+-        // SIL6250_VERBOSE=1 enables the library's low-level transport tracing
+-        // (TX/RX dumps, finger polls, checksum mismatches) on stderr, which the
+-        // service captures into the journal. Diagnostic only; off by default.
+-        if std::env::var_os("SIL6250_VERBOSE").is_some() {
+-            e.set_verbose(true);
+-        }
+         Ok(Engine(e))
+     }
+
+-    /// Capture one frame with quality gating.
+-    ///
+-    /// Returns `None` on timeout or after exhausting `max_retry` quality failures.
+-    pub fn capture(
+-        &mut self,
+-        finger_ms: u32,
+-        quality_min: f32,
+-        max_retry: u32,
+-    ) -> Option<(Frame, Box<[u8; IMG_SIZE]>)> {
+-        let mut raw = Box::new([0u8; IMG_SIZE]);
+-        for attempt in 0..=max_retry {
+-            let arr = self.0.capture_frame(finger_ms).ok()?;
+-            *raw = arr;
+-            let frame = Frame::from_raw(&raw);
+-            let q = frame.quality();
+-            let ok = q >= quality_min || attempt >= max_retry;
+-            tracing::debug!(attempt, q, quality_min, ok, "capture quality");
+-            if ok {
+-                return Some((frame, raw));
+-            }
+-            self.wait_finger_up(4000);
++    pub fn capture(&mut self, finger_ms: u32) -> io::Result<Option<Frame>> {
++        let result = self.0.try_capture_frame(finger_ms);
++        if self.slept() {
++            return Ok(None);
+         }
+-        None
++        Ok(result?.map(|raw| Frame::from_raw(&raw)))
++    }
++
++    pub fn wait_finger_up(&mut self, timeout_ms: u32) -> io::Result<bool> {
++        let result = self.0.try_wait_finger_up(timeout_ms);
++        if self.slept() { Ok(false) } else { result }
+     }
+
+-    pub fn wait_finger_up(&mut self, timeout_ms: u32) -> bool {
+-        self.0.wait_finger_up(timeout_ms)
++    pub fn slept(&self) -> bool {
++        self.0.slept()
+     }
+ }
+diff --git a/sil6250d/src/main.rs b/sil6250d/src/main.rs
+index 513bd55..02744a3 100644
+--- a/sil6250d/src/main.rs
++++ b/sil6250d/src/main.rs
+@@ -1,2 +1,4 @@
++#![forbid(unsafe_code)]
++
+ mod device;
+ mod engine;
+@@ -27,7 +29,6 @@ async fn main() -> anyhow::Result<()> {
+     // Harden file creation: all newly created files/directories are owner-only.
+     // This complements the explicit modes used in storage.rs.
+-    unsafe {
+-        libc::umask(0o077);
+-    }
++    use nix::sys::stat::{umask, Mode};
++    umask(Mode::S_IRWXG | Mode::S_IRWXO);
+
+     storage::init_storage().context("initialize enrollment storage directory")?;
+diff --git a/sil6250d/src/storage.rs b/sil6250d/src/storage.rs
+index 21f04fe..7b3e2c8 100644
+--- a/sil6250d/src/storage.rs
++++ b/sil6250d/src/storage.rs
+@@ -97,16 +97,11 @@ pub fn save_features(username: &str, finger: &str, features: &[Features]) -> io:
+ }
+
+-/// Load stored extracted feature sets. Returns an empty vec if nothing stored.
++/// A missing or empty record is not a successful, partial gallery.
+ pub fn load_features(username: &str, finger: &str) -> io::Result<Vec<Features>> {
+     let path = finger_path(username, finger)?;
+-    let f = match OpenOptions::new()
++    let f = OpenOptions::new()
+         .read(true)
+         .custom_flags(libc::O_NOFOLLOW)
+-        .open(&path)
+-    {
+-        Ok(f) => f,
+-        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(vec![]),
+-        Err(e) => return Err(e),
+-    };
++        .open(&path)?;
+     let metadata = f.metadata()?;
+     if !metadata.file_type().is_file() {
+@@ -118,4 +113,7 @@ pub fn load_features(username: &str, finger: &str) -> io::Result<Vec<Features>>
+     let mut buf = Vec::new();
+     f.take(MAX_ENROLLMENT_BYTES + 1).read_to_end(&mut buf)?;
++    if buf.is_empty() {
++        return Err(io::Error::new(io::ErrorKind::InvalidData, "empty enrollment"));
++    }
+     if buf.len() as u64 > MAX_ENROLLMENT_BYTES {
+         return Err(io::Error::new(io::ErrorKind::InvalidData, "enrollment file too large"));
+@@ -141,22 +139,28 @@ pub fn load_features(username: &str, finger: &str) -> io::Result<Vec<Features>>
+
+ /// List finger names with stored data for `username`.
+-pub fn list_enrolled(username: &str) -> Vec<String> {
+-    if check_component(username).is_err() {
+-        return vec![];
+-    }
+-    let user_dir = Path::new(STORAGE_DIR).join(username);
+-    let Ok(rd) = std::fs::read_dir(&user_dir) else {
+-        return vec![];
++pub fn list_enrolled(username: &str) -> io::Result<Vec<String>> {
++    check_component(username)?;
++    list_dir(&Path::new(STORAGE_DIR).join(username))
++}
++
++fn list_dir(user_dir: &Path) -> io::Result<Vec<String>> {
++    let entries = match fs::read_dir(user_dir) {
++        Ok(entries) => entries,
++        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
++        Err(e) => return Err(e),
+     };
+-    rd.filter_map(|entry| {
+-        let entry = entry.ok()?;
+-        let name = entry.file_name().into_string().ok()?;
+-        if !entry.file_type().ok()?.is_dir() {
+-            return None;
++    let mut fingers = Vec::new();
++    for entry in entries {
++        let entry = entry?;
++        if !entry.file_type()?.is_dir() {
++            continue;
+         }
+-        let metadata = fs::symlink_metadata(entry.path().join("features.bin")).ok()?;
+-        metadata.file_type().is_file().then_some(name)
+-    })
+-    .collect()
++        let meta = fs::symlink_metadata(entry.path().join("features.bin"))?;
++        if !meta.is_file() || meta.len() == 0 {
++            return Err(io::Error::new(io::ErrorKind::InvalidData, "invalid enrollment file"));
++        }
++        fingers.push(entry.file_name().into_string().map_err(|_| io::ErrorKind::InvalidData)?);
++    }
++    Ok(fingers)
+ }
+
+@@ -183,4 +187,18 @@ mod tests {
+     }
+
++    #[test]
++    fn a_broken_entry_must_not_shrink_the_gallery() {
++        let dir = std::env::temp_dir().join(format!("sil6250-test-{}", std::process::id()));
++        fs::create_dir(&dir).unwrap();
++        fs::create_dir(dir.join("one")).unwrap();
++        fs::write(dir.join("one/features.bin"), b"placeholder").unwrap();
++        assert_eq!(list_dir(&dir).unwrap(), ["one"]);
++        fs::create_dir(dir.join("two")).unwrap();
++        assert_eq!(list_dir(&dir).unwrap_err().kind(), io::ErrorKind::NotFound);
++        fs::write(dir.join("two/features.bin"), b"").unwrap();
++        assert_eq!(list_dir(&dir).unwrap_err().kind(), io::ErrorKind::InvalidData);
++        fs::remove_dir_all(dir).unwrap();
++    }
++
+     #[test]
+     fn record_offsets_cannot_overflow() {

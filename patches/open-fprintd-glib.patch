@@ -1,0 +1,17 @@
+diff --git a/dbus_service/open-fprintd b/dbus_service/open-fprintd
+index 7a576af..53eb035 100755
+--- a/dbus_service/open-fprintd
++++ b/dbus_service/open-fprintd
+@@ -5,5 +5,5 @@ import dbus.mainloop.glib
+ import dbus.service
+ dbus.mainloop.glib.DBusGMainLoop(set_as_default=True)
+-from gi.repository import GObject
++from gi.repository import GLib
+ import logging
+ import argparse
+@@ -23,4 +23,3 @@ if __name__ == '__main__':
+     server = Manager(bus_name)
+
+-    GObject.MainLoop().run()
+-
++    GLib.MainLoop().run()

@@ -1,0 +1,386 @@
+diff --git a/sil6250/Cargo.toml b/sil6250/Cargo.toml
+index db880ea..00e5114 100644
+--- a/sil6250/Cargo.toml
++++ b/sil6250/Cargo.toml
+@@ -6,4 +6,4 @@ edition = "2021"
+ [dependencies]
+ openssl = "0.10"
+-nix = { version = "0.29", features = ["ioctl", "mman"] }
++nix = { version = "0.29", features = ["ioctl", "mman", "time"] }
+ thiserror = "2"
+diff --git a/sil6250/src/engine.rs b/sil6250/src/engine.rs
+index 13ea2a9..532f0c4 100644
+--- a/sil6250/src/engine.rs
++++ b/sil6250/src/engine.rs
+@@ -373,36 +373,25 @@ fn img_pull_record(e: &mut EngineShared) -> io::Result<()> {
+ // ---- finger polling --------------------------------------------------------
+
+-fn poll_finger(dev: &mut PetaicDev, timeout_ms: u32) -> bool {
+-    let mut waited = 0u32;
+-    while waited < timeout_ms {
+-        let mut st = [0xffu8];
+-        if dev
+-            .xfer(PETAIT_CMD_POLL, PETAIT_DIR_OUT, PETAIT_ACCESS_WIDTH_32BIT, &[], &mut st, 1, 2, 10)
+-            .is_ok()
+-            && st[0] == 0x01
+-        {
+-            return true;
++fn poll_until(timeout_ms: u32, mut poll: impl FnMut() -> io::Result<bool>) -> io::Result<bool> {
++    // Account for time spent in the command, not only the 40 ms pause.
++    let deadline = Instant::now() + Duration::from_millis(timeout_ms as u64);
++    while Instant::now() < deadline {
++        if poll()? {
++            return Ok(true);
+         }
+-        sleep(Duration::from_millis(40));
+-        waited += 40;
++        sleep(Duration::from_millis(40).min(deadline.saturating_duration_since(Instant::now())));
+     }
+-    false
++    Ok(false)
+ }
+
+-fn poll_finger_up(dev: &mut PetaicDev, timeout_ms: u32) -> bool {
+-    let mut waited = 0u32;
+-    while waited < timeout_ms {
++fn poll_finger(dev: &mut PetaicDev, timeout_ms: u32, wanted: u8) -> io::Result<bool> {
++    poll_until(timeout_ms, || {
+         let mut st = [0xffu8];
+-        if dev
+-            .xfer(PETAIT_CMD_POLL, PETAIT_DIR_OUT, PETAIT_ACCESS_WIDTH_32BIT, &[], &mut st, 1, 2, 10)
+-            .is_ok()
+-            && st[0] == 0x00
+-        {
+-            return true;
++        let n = dev.xfer(PETAIT_CMD_POLL, PETAIT_DIR_OUT, PETAIT_ACCESS_WIDTH_32BIT, &[], &mut st, 1, 2, 10)?;
++        if n != 1 {
++            return Err(io::Error::from(io::ErrorKind::UnexpectedEof));
+         }
+-        sleep(Duration::from_millis(40));
+-        waited += 40;
+-    }
+-    false
++        Ok(st[0] == wanted)
++    })
+ }
+
+@@ -583,5 +572,4 @@ impl Engine {
+         &mut self,
+         img: &mut [u8; IMG_SIZE],
+-        finger_ms: u32,
+     ) -> io::Result<()> {
+         self.shared.phase = Phase::Image;
+@@ -591,8 +579,4 @@ impl Engine {
+         self.shared.last_head = [0; 16];
+
+-        if !poll_finger(&mut self.shared.dev, finger_ms) {
+-            return Err(io::Error::from_raw_os_error(nix::libc::ETIMEDOUT));
+-        }
+-
+         // Arm only after finger is confirmed down; 0x37 is one-shot.
+         request_image(&mut self.shared.dev)?;
+@@ -633,32 +617,47 @@ impl Engine {
+     /// session, and retries on a desynced GCM stream.
+     pub fn capture_frame(&mut self, finger_ms: u32) -> io::Result<[u8; IMG_SIZE]> {
++        self.try_capture_frame(finger_ms)?
++            .ok_or_else(|| io::Error::from_raw_os_error(nix::libc::ETIMEDOUT))
++    }
++
++    pub fn slept(&self) -> bool {
++        self.shared.dev.slept()
++    }
++
++    /// Only a normal poll without contact returns None. A transport timeout,
++    /// a failed handshake or an unreadable frame must reach the caller.
++    pub fn try_capture_frame(&mut self, finger_ms: u32) -> io::Result<Option<[u8; IMG_SIZE]>> {
+         let mut img = [0u8; IMG_SIZE];
+-        for attempt in 0..CAPTURE_ATTEMPTS {
++        let mut last_error = None;
++        let mut attempts = 0;
++        loop {
++            attempts += 1;
+             self.session_ensure()?;
+-            let fm = if attempt == 0 { finger_ms } else { 3000 };
+-            match self.capture_through_session(&mut img, fm) {
+-                Ok(()) => return Ok(img),
+-                Err(ref e) if e.raw_os_error() == Some(nix::libc::ETIMEDOUT) && attempt == 0 => {
+-                    return Err(io::Error::from_raw_os_error(nix::libc::ETIMEDOUT));
+-                }
++            if !poll_finger(&mut self.shared.dev, finger_ms, 1)? {
++                return last_error.map_or(Ok(None), Err);
++            }
++            match self.capture_through_session(&mut img) {
++                Ok(()) => return Ok(Some(img)),
+                 Err(e) => {
+                     self.session_drop();
+-                    if self.shared.verbose {
+-                        eprintln!(
+-                            "[engine] attempt {} failed ({}); re-handshaking",
+-                            attempt + 1,
+-                            e
+-                        );
++                    if self.slept() || e.kind() == io::ErrorKind::TimedOut
++                        || attempts >= CAPTURE_ATTEMPTS
++                    {
++                        return Err(e);
+                     }
++                    last_error = Some(e);
+                     sleep(Duration::from_millis(150));
+                 }
+             }
+         }
+-        Err(io::Error::from_raw_os_error(nix::libc::ETIMEDOUT))
++    }
++
++    pub fn try_wait_finger_up(&mut self, timeout_ms: u32) -> io::Result<bool> {
++        poll_finger(&mut self.shared.dev, timeout_ms, 0)
+     }
+
+     /// Wait for the finger to lift (returns `true`) or for `timeout_ms` to elapse.
+     pub fn wait_finger_up(&mut self, timeout_ms: u32) -> bool {
+-        poll_finger_up(&mut self.shared.dev, timeout_ms)
++        self.try_wait_finger_up(timeout_ms).unwrap_or(false)
+     }
+ }
+@@ -668,4 +667,23 @@ mod timeout_tests {
+     use super::*;
+
++    #[test]
++    fn no_contact_is_not_a_transport_timeout() {
++        assert!(!poll_until(1, || Ok(false)).unwrap());
++        assert!(poll_until(100, || Ok(true)).unwrap());
++        let error = poll_until(100, || Err(io::ErrorKind::TimedOut.into())).unwrap_err();
++        assert_eq!(error.kind(), io::ErrorKind::TimedOut);
++    }
++
++    #[test]
++    fn slow_poll_uses_the_real_deadline() {
++        let mut calls = 0;
++        assert!(!poll_until(60, || {
++            calls += 1;
++            sleep(Duration::from_millis(65));
++            Ok(false)
++        }).unwrap());
++        assert_eq!(calls, 1);
++    }
++
+     #[test]
+     fn expired_handshake_budget_is_rejected() {
+diff --git a/sil6250/src/transport.rs b/sil6250/src/transport.rs
+index 59ffea1..70aab71 100644
+--- a/sil6250/src/transport.rs
++++ b/sil6250/src/transport.rs
+@@ -6,5 +6,5 @@ use std::num::NonZeroUsize;
+ use std::os::unix::io::AsRawFd;
+ use std::thread::sleep;
+-use std::time::Duration;
++use std::time::{Duration, Instant};
+
+ use nix::sys::mman::{mmap, munmap, MapFlags, ProtFlags};
+@@ -46,4 +46,23 @@ const NOTIFY_HIGH_MS: u64 = 10;
+ const READ_POST_MS: u64 = 20;
+ const WAIT_IRQ_DEFAULT_MS: u32 = 500;
++/// Upper bound for the RX-ready doorbell after a `xfer` request.
++const XFER_IRQ_MS: u32 = 200;
++/// Stale responses `xfer` will consume while waiting for its own.
++const XFER_STALE_DRAIN: u32 = 4;
++/// Doorbell wait, before each `xfer` request, for a response nobody consumed.
++/// The line is level-high while one is staged, so this only costs time when
++/// the window is empty.
++const XFER_PRE_DRAIN_MS: u32 = 10;
++/// Growth of the sleep offset that counts as a suspend. Reading the two clocks
++/// is not atomic, so allow for jitter; no real suspend is this short.
++const SLEPT_SLACK: Duration = Duration::from_millis(100);
++
++/// Time the system has spent suspended or hibernated since boot:
++/// CLOCK_BOOTTIME keeps counting across sleep, CLOCK_MONOTONIC does not.
++fn sleep_offset() -> std::io::Result<Duration> {
++    use nix::time::ClockId;
++    let boot = Duration::from(ClockId::CLOCK_BOOTTIME.now()?);
++    Ok(boot.saturating_sub(ClockId::CLOCK_MONOTONIC.now()?.into()))
++}
+
+ // ---- device ----------------------------------------------------------------
+@@ -55,4 +74,6 @@ pub struct PetaicDev {
+     seq: u8,
+     pub verbose: bool,
++    /// `sleep_offset()` when the device was opened.
++    sleep_mark: Duration,
+ }
+
+@@ -62,4 +83,5 @@ unsafe impl Send for PetaicDev {}
+ impl PetaicDev {
+     pub fn open(path: &str) -> std::io::Result<Self> {
++        let sleep_mark = sleep_offset()?;
+         let file = OpenOptions::new().read(true).write(true).open(path)?;
+         let fd = file.as_raw_fd();
+@@ -90,5 +112,24 @@ impl PetaicDev {
+             .ok_or_else(|| std::io::Error::from_raw_os_error(nix::libc::EINVAL))?;
+
+-        Ok(PetaicDev { file, window, window_size: size, seq: 0, verbose: false })
++        Ok(PetaicDev {
++            file,
++            window,
++            window_size: size,
++            seq: 0,
++            verbose: false,
++            sleep_mark,
++        })
++    }
++
++    /// Never reuse a stale sensor session after suspend or hibernation.
++    pub fn slept(&self) -> bool {
++        sleep_offset().map_or(true, |now| now > self.sleep_mark + SLEPT_SLACK)
++    }
++
++    fn check_awake(&self) -> std::io::Result<()> {
++        if self.slept() {
++            return Err(std::io::Error::from_raw_os_error(nix::libc::ESTALE));
++        }
++        Ok(())
+     }
+
+@@ -167,4 +208,30 @@ impl PetaicDev {
+     }
+
++    // A timeout means no pending packet; other ioctl errors are not timeouts.
++    fn ready(&self, ms: u32) -> std::io::Result<bool> {
++        let result = self.wait_irq(ms);
++        self.check_awake()?;
++        match result {
++            Ok(()) => Ok(true),
++            Err(e) if e.kind() == std::io::ErrorKind::TimedOut => Ok(false),
++            Err(e) => Err(e),
++        }
++    }
++
++    fn drain_staged(&self) -> std::io::Result<()> {
++        let mut rx = [0u8; 64];
++        for _ in 0..XFER_STALE_DRAIN {
++            if !self.ready(XFER_PRE_DRAIN_MS)? {
++                break;
++            }
++            self.shm_read(&mut rx)?;
++            if Self::dead_window(&rx) {
++                break;
++            }
++            self.strobe_read_done()?;
++        }
++        Ok(())
++    }
++
+     fn dead_window(rx: &[u8]) -> bool {
+         rx.len() >= 8 && rx[..8].iter().all(|&b| b == 0xff)
+@@ -208,34 +275,65 @@ impl PetaicDev {
+         let mut rx = [0u8; PETAIC_READ_CHUNK_MAX];
+         let tries = if tries == 0 { 1 } else { tries };
++        let irq_ms = XFER_IRQ_MS.max(timeout_ms);
++        let read_len = PETAIC_READ_CHUNK_MAX & !7;
+         for _ in 0..tries {
++            self.check_awake()?;
++            // The RX-ready line is level-high while the EC holds a response we
++            // have not acknowledged. Anything staged before we send was never
++            // consumed (e.g. the second answer to a re-sent request): drop it,
++            // or it would pass as the answer to this request and leave the
++            // mailbox one response behind for good (the sensor MCU stays
++            // powered across reboots).
++            self.drain_staged()?;
+             self.shm_write(&tx[..frame_len])?;
+             self.strobe_write_done()?;
+-            sleep(Duration::from_millis(if timeout_ms == 0 { 10 } else { timeout_ms as u64 }));
+-            let read_len = PETAIC_READ_CHUNK_MAX & !7;
+-            self.shm_read(&mut rx[..read_len])?;
+-            if self.verbose {
+-                Self::dump("RX", &rx[..48.min(read_len)]);
+-            }
+-            if Self::dead_window(&rx[..read_len]) {
+-                continue;
+-            }
+-            // Win-style success: OutputBuffer at offset 7
+-            if rx[0] == 0x5A
+-                && rx[1] == cmd
+-                && rx[2] == 0x04
+-                && expected_rx_len > 0
+-                && 7 + expected_rx_len <= read_len
+-            {
+-                self.strobe_read_done()?;
+-                rx_buf[..expected_rx_len].copy_from_slice(&rx[7..7 + expected_rx_len]);
+-                return Ok(expected_rx_len);
+-            }
+-            if let Some(f) = parse_frame(&rx[..read_len]) {
+-                if f.cmd == cmd && f.checksum_ok {
++            // Wait for the doorbell rather than a fixed delay: 10 ms is not
++            // always enough (e.g. MateBook D16). Read the window only while the
++            // line says a response is staged. After a timeout it still holds
++            // the previous, already acknowledged response, which for a repeated
++            // poll carries the same cmd and would be taken for a fresh one.
++            let deadline = Instant::now() + Duration::from_millis(irq_ms as u64);
++            let mut stale = 0;
++            while stale <= XFER_STALE_DRAIN {
++                let left = deadline.saturating_duration_since(Instant::now()).as_millis() as u32;
++                if left == 0 || !self.ready(left)? {
++                    break; // nothing staged in time: re-send
++                }
++                self.shm_read(&mut rx[..read_len])?;
++                if self.verbose {
++                    Self::dump("RX", &rx[..48.min(read_len)]);
++                }
++                if Self::dead_window(&rx[..read_len]) {
++                    break;
++                }
++                // Win-style success: OutputBuffer at offset 7
++                if rx[0] == 0x5A
++                    && rx[1] == cmd
++                    && rx[2] == 0x04
++                    && expected_rx_len > 0
++                    && 7 + expected_rx_len <= read_len
++                {
+                     self.strobe_read_done()?;
+-                    let n = f.payload.len().min(rx_buf.len());
+-                    rx_buf[..n].copy_from_slice(&f.payload[..n]);
+-                    return Ok(n);
++                    rx_buf[..expected_rx_len].copy_from_slice(&rx[7..7 + expected_rx_len]);
++                    return Ok(expected_rx_len);
++                }
++                if let Some(f) = parse_frame(&rx[..read_len]) {
++                    if f.cmd == cmd && f.checksum_ok {
++                        self.strobe_read_done()?;
++                        let n = f.payload.len().min(rx_buf.len());
++                        rx_buf[..n].copy_from_slice(&f.payload[..n]);
++                        return Ok(n);
++                    }
+                 }
++                // A response to some other command is staged: consume it and
++                // wait for ours instead of re-sending.
++                if self.verbose {
++                    eprintln!(
++                        "[xfer] stale response for cmd 0x{:02x} (want 0x{:02x}), draining",
++                        rx[1], cmd
++                    );
++                }
++                self.strobe_read_done()?;
++                stale += 1;
+             }
+         }
+@@ -280,4 +378,5 @@ impl PetaicDev {
+         let tries = if tries == 0 { 1 } else { tries };
+         for _ in 0..tries {
++            self.check_awake()?;
+             if read_only {
+                 match self.wait_irq(timeout_ms) {
+@@ -335,2 +434,15 @@ impl Drop for PetaicDev {
+     }
+ }
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    #[test]
++    fn sleep_offset_is_steady_while_awake() {
++        let before = sleep_offset().unwrap();
++        for _ in 0..1000 {
++            assert!(sleep_offset().unwrap() <= before + SLEPT_SLACK);
++        }
++    }
++}

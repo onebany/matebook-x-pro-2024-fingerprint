@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 #
 # Huawei MateBook X Pro 2024 — Silead SIL6250 fingerprint reader (in the power
-# button) on Ubuntu 26.04.
+# button) on Ubuntu.
 #
 #   sudo ./install.sh
 #
@@ -19,13 +19,20 @@ set -euo pipefail
 
 [[ $EUID -eq 0 ]] || { echo "run as root: sudo $0" >&2; exit 1; }
 
+compgen -G '/sys/bus/acpi/devices/SIL6250:*' >/dev/null || {
+    echo "No SIL6250 ACPI device; leaving the fingerprint stack alone." >&2
+    exit 1
+}
+
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 SRC="${SRC:-/usr/local/src/matebook-fingerprint}"
 
 OPENFPRINTD_REPO=https://github.com/uunicorn/open-fprintd.git
 OPENFPRINTD_REF=b7073730bccca36e84484e3fcb4f8253ea038d07
 SIL6250_REPO=https://github.com/AlexDaichendt/sil6250-linux.git
-SIL6250_REF=0148954c0ee7559ae4d016aef64079d0c44474f3
+# Keep the existing sensor connection; backport EC and resume fixes only.
+SIL6250_REF=9b2ce0e38f1ead9233febb657f7f82a882b3bd0d
+SIL_SRC="$SRC/sil6250-linux-${SIL6250_REF:0:8}"
 
 log() { printf '\033[1;34m==>\033[0m %s\n' "$*"; }
 
@@ -46,15 +53,35 @@ apply_once() { # dir patch
 }
 
 log "Packages"
-apt-get install -y --no-install-recommends \
-    git build-essential dkms "linux-headers-$(uname -r)" cargo rustc \
+apt-get install -y --no-install-recommends --no-remove \
+    git build-essential dkms "linux-headers-$(uname -r)" cargo rustc libssl-dev pkg-config \
     python3-setuptools python3-dbus python3-gi \
     fprintd libpam-fprintd >/dev/null
+
+# ------------------------------------------------------------------------- PAM
+log "PAM: fingerprint only via gdm-fingerprint (parallel with password)"
+# --disable records the choice in /var/lib/pam/seen, so later libpam-* upgrades
+# (which re-run pam-auth-update) keep it off. --remove is meant for package
+# removal and leaves the profile "unseen".
+pam-auth-update --disable fprintd
+if [[ ! -r /etc/pam.d/common-auth ]] || grep -q pam_fprintd /etc/pam.d/common-auth; then
+    echo "!! cannot verify a clean /etc/pam.d/common-auth; check the local PAM configuration" >&2
+    exit 1
+fi
+[[ -f /etc/pam.d/gdm-fingerprint ]] || echo "!! /etc/pam.d/gdm-fingerprint missing (libpam-fprintd?)" >&2
 
 mkdir -p "$SRC"
 log "Sources -> $SRC"
 fetch "$OPENFPRINTD_REPO" "$OPENFPRINTD_REF" "$SRC/open-fprintd"
-fetch "$SIL6250_REPO" "$SIL6250_REF" "$SRC/sil6250-linux"
+fetch "$SIL6250_REPO" "$SIL6250_REF" "$SIL_SRC"
+for p in "$HERE"/patches/sil6250-*.patch; do
+    apply_once "$SIL_SRC" "$p"
+done
+
+# Fail on missing crates or incompatible build dependencies before switching
+# the D-Bus service. Upstream reuses this build during installation.
+log "Building sil6250d"
+(cd "$SIL_SRC" && cargo build --locked --release -p sil6250d)
 
 # ---------------------------------------------------------------- open-fprintd
 log "open-fprintd"
@@ -78,35 +105,42 @@ install -m644 "$HERE/system/open-fprintd.service" \
 systemctl daemon-reload
 systemctl reload dbus 2>/dev/null || true
 systemctl enable -q open-fprintd open-fprintd-suspend open-fprintd-resume
+
+# Back up only a running backend; never copy enrollment data.
+backup=
+if systemctl is-active -q sil6250d; then
+    backup="$(mktemp -d /run/sil6250-backup.XXXXXXXX)"
+    backend=(/usr/local/bin/sil6250d /etc/systemd/system/sil6250d.service
+             /etc/dbus-1/system.d/io.github.uunicorn.Fprint.conf)
+    cp -a "${backend[@]}" "$backup/"
+fi
 systemctl restart open-fprintd
 
-# --------------------------------------------------------------------- sil6250
 log "sil6250 kernel module + sil6250d (upstream install.sh)"
-# Upstream copies the module into /usr/src for DKMS, installs udev rule, builds
-# the daemon with cargo, installs unit + D-Bus policy, enables and starts it.
-# Its `dkms add` refuses an already registered version, so drop ours first.
-sil_ver="$(sed -n 's/^PACKAGE_VERSION="\(.*\)"/\1/p' "$SRC/sil6250-linux/kernel/dkms.conf")"
-dkms remove "sil6250/$sil_ver" --all >/dev/null 2>&1 || true
-(cd "$SRC/sil6250-linux" && ./install.sh)
-
-# ------------------------------------------------------------------------- PAM
-log "PAM: fingerprint only via gdm-fingerprint (parallel with password)"
-# --disable records the choice in /var/lib/pam/seen, so later libpam-* upgrades
-# (which re-run pam-auth-update) keep it off. --remove is meant for package
-# removal and leaves the profile "unseen".
-pam-auth-update --disable fprintd
-if grep -q pam_fprintd /etc/pam.d/common-auth; then
-    echo "!! pam_fprintd still in /etc/pam.d/common-auth — remove that line by hand" >&2
+if ! (cd "$SIL_SRC" && PREFIX=/usr/local ./install.sh); then
+    if [[ -n $backup ]]; then
+        echo "!! SIL6250 upgrade failed; restoring backend from $backup" >&2
+        for f in "${backend[@]}"; do
+            cp -aT --remove-destination "$backup/${f##*/}" "$f"
+        done
+        systemctl daemon-reload
+        systemctl reload dbus 2>/dev/null || true
+        systemctl restart sil6250d
+    fi
+    exit 1
 fi
-[[ -f /etc/pam.d/gdm-fingerprint ]] || echo "!! /etc/pam.d/gdm-fingerprint missing (libpam-fprintd?)" >&2
+if [[ -n $backup ]]; then rm -rf -- "$backup"; fi
 
 install -m755 "$HERE/scripts/fingerprint-diagnose.sh" /usr/local/bin/fingerprint-diagnose
 
-cat <<EOF
+cat <<'EOF'
 
-Done. Enroll a finger (sensor is the POWER BUTTON, hold 2-3 s per step):
+Done. Reboot to load the new kernel module. Test existing prints first:
 
-    fprintd-enroll
+    fprintd-verify
+
+Before adding a finger, check existing names: fprintd-list "$USER"
+Use fprintd-enroll -f NAME only with an unused finger to avoid replacing a print.
 
 Then lock the screen: touch the button or type the password, whichever first.
 Diagnostics: fingerprint-diagnose

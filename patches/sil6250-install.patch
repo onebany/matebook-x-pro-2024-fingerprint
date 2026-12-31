@@ -1,0 +1,49 @@
+diff --git a/install.sh b/install.sh
+index 57d7161..4fb74ee 100755
+--- a/install.sh
++++ b/install.sh
+@@ -34,9 +34,8 @@ stage_kernel() {
+     local ver
+     ver="$(sed -n 's/^PACKAGE_VERSION="\(.*\)"/\1/p' "$HERE/kernel/dkms.conf")"
+-    as_root rm -rf "/usr/src/sil6250-${ver}"
+-    as_root cp -r "$HERE/kernel" "/usr/src/sil6250-${ver}"
+-    as_root dkms add    "sil6250/${ver}"
+-    as_root dkms build  "sil6250/${ver}"
+-    as_root dkms install "sil6250/${ver}" --force
++    # dkms install adds and builds missing versions. Keep other kernels intact.
++    as_root install -d "/usr/src/sil6250-${ver}"
++    as_root cp -r "$HERE/kernel/." "/usr/src/sil6250-${ver}/"
++    as_root dkms install "sil6250/${ver}" -k "$(uname -r)" --force
+   else
+     warn "dkms not found; building out-of-tree (won't survive kernel upgrades)"
+@@ -65,5 +64,5 @@ stage_kernel() {
+     fi
+   fi
+-  as_root udevadm trigger -s misc || true
++  as_root udevadm trigger --settle --subsystem-match=misc --sysname-match=sil6250
+ }
+
+@@ -106,5 +105,5 @@ stage_daemon() {
+   as_root systemctl daemon-reload
+   as_root systemctl enable sil6250d
+-  as_root systemctl restart sil6250d || true
++  as_root systemctl restart sil6250d
+ }
+
+@@ -192,5 +191,5 @@ main() {
+   local ran=" ${stages[*]} "
+   if [[ "$ran" == *" kernel "* && "$ran" == *" daemon "* ]]; then
+-    log "Done. Enroll with: fprintd-enroll (or GNOME/KDE Settings)"
++    log "SIL6250 installation complete."
+   else
+     warn "Partial install (ran:${stages[*]})."
+diff --git a/kernel/dkms.conf b/kernel/dkms.conf
+index 5a6271c..6d0d9f2 100644
+--- a/kernel/dkms.conf
++++ b/kernel/dkms.conf
+@@ -1,4 +1,4 @@
+ PACKAGE_NAME="sil6250"
+-PACKAGE_VERSION="0.1.0"
++PACKAGE_VERSION="0.1.0.20261221"
+ BUILT_MODULE_NAME[0]="sil6250"
+ DEST_MODULE_LOCATION[0]="/extra"
